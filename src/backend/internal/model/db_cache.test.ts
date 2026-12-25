@@ -247,26 +247,68 @@ test("getDb: TTL 过期后允许重新加载（缓存不是永久固化）", asy
   assert.equal(stats.load, 2, "TTL 过期后应重新 load，以获取其他实例的写入")
 })
 
+/**
+ * 兜底缓存需要一个「存储绑定对象」才能定键（键 = 驱动 + 格式 + 绑定对象身份）。
+ * 绑定对象身份稳定就命中；因此这里给同一个用例的两次调用传**同一个**绑定对象，
+ * 只让 env 容器对象换新 —— 正是 Workers 上 `c.env` 每请求新建的形态。
+ */
+const FAKE_BINDING = {
+  get: async () => null,
+  put: async () => {},
+  delete: async () => {},
+  list: async () => ({ keys: [] }),
+}
+
+/** 按 key 取设置值（ensureDefaultSettings 会把默认项前置，不能用下标）。 */
+const settingValue = (db: any, key: string) =>
+  db.settings.find((s: any) => s.key === key)?.value
+
 test("getDb: 模块级兜底缓存在对象键 miss 时仍能复用（Workers 上 env 每请求换对象）", async () => {
   // 回归：dbCache / dbInflight 都以 envCtx 对象为键，而 Cloudflare Workers 上
   // `c.env` 可能每请求都是新对象 —— 于是每请求都「整库读 + JSON.parse」。
-  // 兜底缓存不看对象身份，只保证最多 1s 陈旧（与原 TTL 语义一致）。
+  // 兜底缓存不以 env 对象身份定键，但**按「是哪个存储绑定」隔离**，因此不会
+  // 在换后端/换 env 时串味（见 db.ts 的 fallbackCacheKey）。
   __resetDbCacheForTest()
   const { backend, stats } = createCountingBackend(SAMPLE)
   __setStoreBackendLoaderForTest(async () => backend)
 
-  const first = await getDb({ DB_DRIVER: "counting" })
+  const first = await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(stats.load, 1)
 
-  // 关键：换一个全新的 env 对象（对象键必然 miss）
-  const second = await getDb({ DB_DRIVER: "counting" })
+  // 关键：换一个全新的 env 容器对象（对象键必然 miss），绑定对象不变
+  const second = await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(
     stats.load,
     1,
     "对象键 miss 时应由模块级兜底缓存接住，不应再触发一次 load",
   )
-  assert.equal(second.settings[0].value, "OpenList")
+  assert.equal(settingValue(second, "site_title"), "OpenList")
   assert.equal(second, first, "兜底缓存复用同一份库快照")
+})
+
+test("getDb: 兜底缓存按绑定对象隔离（换绑定的 env 必须重新读取）", async () => {
+  // 语义不变量：**不同 env（不同存储）之间不得串用快照**。否则「读取失败要拒绝
+  // 初始化」「自动初始化要真正落盘」这类约束会被上一个 env 的旧快照绕过
+  // （见 server/init_setup_guard.test.ts）。
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+
+  await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
+  assert.equal(stats.load, 1)
+
+  const anotherBinding = {
+    get: async () => null,
+    put: async () => {},
+    delete: async () => {},
+    list: async () => ({ keys: [] }),
+  }
+  await getDb({ DB_DRIVER: "counting", KV: anotherBinding })
+  assert.equal(
+    stats.load,
+    2,
+    "换了存储绑定就必须重新读取，不得复用上一个绑定的快照",
+  )
 })
 
 test("getDb: 兜底缓存同样受 1s TTL 约束（不是永久固化）", async () => {
@@ -274,11 +316,11 @@ test("getDb: 兜底缓存同样受 1s TTL 约束（不是永久固化）", async
   const { backend, stats } = createCountingBackend(SAMPLE)
   __setStoreBackendLoaderForTest(async () => backend)
 
-  await getDb({ DB_DRIVER: "counting" })
+  await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(stats.load, 1)
 
   await new Promise((r) => setTimeout(r, 1100))
-  await getDb({ DB_DRIVER: "counting" })
+  await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(stats.load, 2, "TTL 过期后换 env 对象应重新 load（获取其他实例的写入）")
 })
 
@@ -287,16 +329,16 @@ test("getDb: saveDb 会同步刷新兜底缓存（写后读一致）", async () 
   const { backend, stats } = createCountingBackend(SAMPLE)
   __setStoreBackendLoaderForTest(async () => backend)
 
-  await getDb({ DB_DRIVER: "counting" })
+  await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(stats.load, 1)
 
   const next = { ...SAMPLE, settings: [{ key: "site_title", value: "Changed" }] }
-  await saveDb(next, { DB_DRIVER: "counting" })
+  await saveDb(next, { DB_DRIVER: "counting", KV: FAKE_BINDING })
 
-  // 换一个全新的 env 对象读取：仍应看到刚写入的值，且不再触发 load
-  const after = await getDb({ DB_DRIVER: "counting" })
+  // 换一个全新的 env 容器对象读取（绑定对象相同）：仍应看到刚写入的值，且不 load
+  const after = await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
   assert.equal(stats.load, 1, "saveDb 应刷新兜底缓存，避免重新 load")
-  assert.equal(after.settings[0].value, "Changed")
+  assert.equal(settingValue(after, "site_title"), "Changed")
 })
 
 test("getDb: __resetDbCacheForTest 同时复位写前守卫状态", async () => {

@@ -1341,17 +1341,59 @@ const dbCache = new WeakMap<object, { ts: number; db: any }>()
 const dbInflight = new WeakMap<object, Promise<any>>()
 
 /**
- * 模块级兜底缓存（**不依赖对象身份**）。
+ * 模块级兜底缓存：给「对象键 miss」的调用一条复用最近一次 load / save 结果的路。
  *
- * 为什么需要：`dbCache` / `dbInflight` 都以 `envCtx` 对象为键。而 Cloudflare
- * Workers 上 `c.env` 可能每个请求都是新对象 —— 于是每请求都 miss、每请求都
- * 整库读 + `JSON.parse`（`DB_FORMAT=map` 下就是整份配置）。这里再加一层与对象
- * 身份无关的兜底：命中时直接复用最近一次 load / save 的结果。
+ * ## 为什么需要
  *
- * TTL 沿用 `DB_CACHE_TTL_MS`（1s），与 `dbCache` 的语义完全一致：同一 isolate
- * 内最多看到 1s 前的配置，`saveDb()` 会立即刷新它。不会引入新的陈旧窗口。
+ * `dbCache` / `dbInflight` 都以 `envCtx` 对象为键。Cloudflare Workers 上
+ * `c.env` 可能**每个请求都是新对象** —— 于是每请求都 miss、每请求都整库读 +
+ * `JSON.parse`（`DB_FORMAT=map` 下就是整份配置）。
+ *
+ * ## 为什么键不能只看「env 里的配置值」
+ *
+ * 同一 isolate 里可能先后出现两个「配置值完全相同、但底层是不同的存储」的 env
+ * （典型：单元测试里两个各持一份 fakeKv 的 env）。只看配置值会让后者命中前者
+ * 的快照，后果是严重的语义破坏 —— 读取失败不再报 500/503、自动初始化不再真正
+ * 落盘。因此键里必须带上「实际那个存储绑定对象的身份」。
+ *
+ * 键 = 驱动名 + 格式名 + 绑定对象身份（见 fallbackCacheKey）。
+ * 绑定对象身份稳定时（prod 单 env 单绑定）命中；若某天 Workers 连绑定包装对象
+ * 也每请求新建，则退化为 miss —— 等价于本次改动之前的行为，不会更差。
+ * 找不到任何绑定对象（内存驱动 / 纯环境变量 / 代理模式）时不启用兜底。
  */
-let fallbackDb: { ts: number; db: any } | null = null
+let fallbackDb: { key: string; ts: number; db: any } | null = null
+
+/** 绑定对象的稳定身份号（WeakMap：不阻止 GC，同一对象恒得同一 ID）。 */
+const bindingIds = new WeakMap<object, number>()
+let bindingIdSeq = 0
+
+/** 可能承载持久化的绑定名（与 store/driver 里的探测名一致）。 */
+const BINDING_NAMES = ["DB", "OPENLIST_DB", "KV", "DO", "ESA_BLOB"]
+
+/**
+ * 兜底缓存的键；找不到任何存储绑定对象时返回 null（此时不启用兜底）。
+ *
+ * 只读属性（零 I/O）：驱动名 / 格式名来自配置，绑定对象身份来自 WeakMap。
+ */
+function fallbackCacheKey(env?: any): string | null {
+  if (!env || typeof env !== "object") return null
+  const procEnv: any =
+    typeof process !== "undefined" ? (process as any).env || {} : {}
+  const driverName = String(env.DB_DRIVER ?? procEnv.DB_DRIVER ?? "auto")
+  const formatName = String(env.DB_FORMAT ?? procEnv.DB_FORMAT ?? "map")
+  for (const name of BINDING_NAMES) {
+    const binding = env[name]
+    if (binding && typeof binding === "object") {
+      let id = bindingIds.get(binding)
+      if (id === undefined) {
+        id = ++bindingIdSeq
+        bindingIds.set(binding, id)
+      }
+      return `${driverName}:${formatName}:${name}#${id}`
+    }
+  }
+  return null
+}
 
 /**
  * 存储后端解析入口。默认直接委托给 store/backend 的 getStoreBackend；
@@ -1405,6 +1447,8 @@ export const __setStoreBackendLoaderForTest = (
   loader: (env: any) => Promise<any>,
 ) => {
   storeBackendLoader = loader
+  // 换了后端解析器 ⇒ 之前的兜底快照不再可信（它来自另一个后端）。
+  fallbackDb = null
 }
 
 /**
@@ -1559,12 +1603,18 @@ export const getDb = async (envCtx?: any) => {
   const hit = dbCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) return hit.db
 
-  // 3) 模块级兜底：对象键 miss 时复用最近一次 load/save 的结果（TTL 相同）。
-  //
-  // 针对 Cloudflare Workers：`c.env` 若每请求都是新对象，上面的对象键缓存会
-  // 每请求 miss，于是每请求都整库读 + JSON.parse。兜底缓存不看对象身份，
-  // 只保证「最多 1s 陈旧」，与原有语义一致。
-  if (fallbackDb && Date.now() - fallbackDb.ts < DB_CACHE_TTL_MS) {
+  // 3) 模块级兜底：对象键 miss 时，按「驱动 + 格式 + 绑定对象身份」复用最近一次
+  //    load/save 的结果（键的构成与理由见 fallbackCacheKey 的注释）。
+  //    针对 Cloudflare Workers：`c.env` 若每请求都是新对象，上面的对象键缓存会
+  //    每请求 miss，于是每请求都整库读 + JSON.parse。兜底不依赖 env 对象身份，
+  //    但仍按「是哪个存储」隔离，因此不会跨 env 串味。
+  const fbKey = fallbackCacheKey(cacheKey)
+  if (
+    fbKey &&
+    fallbackDb &&
+    fallbackDb.key === fbKey &&
+    Date.now() - fallbackDb.ts < DB_CACHE_TTL_MS
+  ) {
     // 顺手补写对象键缓存，让同请求内的后续调用直接命中第一层。
     dbCache.set(cacheKey, { ts: fallbackDb.ts, db: fallbackDb.db })
     return fallbackDb.db
@@ -1574,7 +1624,7 @@ export const getDb = async (envCtx?: any) => {
     .then((db) => {
       const ts = Date.now()
       dbCache.set(cacheKey, { ts, db })
-      fallbackDb = { ts, db }
+      if (fbKey) fallbackDb = { key: fbKey, ts, db }
       return db
     })
     .finally(() => {
@@ -2357,10 +2407,14 @@ export const saveDb = async (
   // 无参调用会以 globalEnvCtx 为键命中缓存，因此这里也同步刷新该键，
   // 否则「写后读」在无参路径上可能读到 TTL 内的旧快照。
   const cacheKey = envCtx || resolveNoArgKey()
-  if (cacheKey) dbCache.set(cacheKey, { ts: Date.now(), db: data })
-  // 模块级兜底缓存同步刷新（见 fallbackDb 的说明）：写入发生在 TTL 内时，
-  // 后续任何 env 对象都应立刻看到新值，而不是旧快照。
-  fallbackDb = { ts: Date.now(), db: data }
+  if (cacheKey) {
+    const ts = Date.now()
+    dbCache.set(cacheKey, { ts, db: data })
+    // 兜底缓存同步刷新（键的构成见 fallbackCacheKey）：写入发生在 TTL 内时，
+    // 同一存储的后续读取应立即看到新值，而不是旧快照。
+    const fbKey = fallbackCacheKey(cacheKey)
+    if (fbKey) fallbackDb = { key: fbKey, ts, db: data }
+  }
 
   // `activeEnv` 已在本函数开头解析（写前守卫也依赖它），这里只需通过可注入的
   // storeBackendLoader 取后端，便于测试统计 load/save 次数。
