@@ -341,6 +341,41 @@ test("getDb: saveDb 会同步刷新兜底缓存（写后读一致）", async () 
   assert.equal(settingValue(after, "site_title"), "Changed")
 })
 
+test("getDb: 落盘失败时兜底缓存必须回滚（未保存的修改不得在缓存里生效）", async () => {
+  // 语义不变量：saveDb 抛错后，失败的修改不得在**任何**一层缓存里可见。
+  // 兜底缓存是本次新增的模块级状态，若漏了回滚，换 env 容器的后续读取会看到
+  // 「接口报 500、但数据已变成新值」的不一致状态。
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  const failingBackend = {
+    ...backend,
+    isConfigured: async () => true,
+    async save() {
+      throw new Error("storage write failed (simulated)")
+    },
+  }
+  __setStoreBackendLoaderForTest(async () => failingBackend)
+
+  const before = await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
+  assert.equal(stats.load, 1)
+  assert.equal(settingValue(before, "site_title"), "OpenList")
+
+  const next = { ...SAMPLE, settings: [{ key: "site_title", value: "Changed" }] }
+  await assert.rejects(
+    () => saveDb(next, { DB_DRIVER: "counting", KV: FAKE_BINDING }),
+    /Failed to persist config/,
+  )
+
+  // 换一个全新的 env 容器对象读取（绑定对象不变）：必须回到保存前的快照，
+  // 不能读到刚被回滚的 "Changed"。
+  const after = await getDb({ DB_DRIVER: "counting", KV: FAKE_BINDING })
+  assert.equal(
+    settingValue(after, "site_title"),
+    "OpenList",
+    "落盘失败后兜底缓存必须回滚到保存前的数据",
+  )
+})
+
 test("getDb: __resetDbCacheForTest 同时复位写前守卫状态", async () => {
   __resetDbCacheForTest()
   const { backend } = createCountingBackend(SAMPLE)

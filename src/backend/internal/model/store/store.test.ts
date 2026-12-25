@@ -634,6 +634,58 @@ test("d1 driver: db.batch 不可用时回退到逐条 run（不因缺 batch 而�
   assert.equal(ddl.length, 9, "无 batch 时应逐条建表（9 条）")
 })
 
+test("d1 driver: db.batch 抛错时回退到逐条 run（不留未建表的半成品状态）", async () => {
+  // 合批是性能优化，不是正确性前提：batch 被拒绝（如平台不支持整批 DDL、
+  // 瞬时错误）时必须回退到逐条提交，且失败的那次不得把 key 记成「已建表」。
+  __resetD1SchemaForTest()
+  const executed: string[] = []
+  let batchCalls = 0
+  const db = {
+    prepare(sql: string) {
+      const stmt: any = {
+        bind() {
+          return stmt
+        },
+        async run() {
+          executed.push(sql)
+          return { success: true }
+        },
+        async first() {
+          executed.push(sql)
+          return null
+        },
+        async all() {
+          executed.push(sql)
+          return { results: [] }
+        },
+      }
+      return stmt
+    },
+    async batch() {
+      batchCalls++
+      throw new Error("D1_ERROR: batch rejected")
+    },
+  }
+
+  await d1Driver.put!("k1", "v1", { DB: db })
+  assert.equal(batchCalls, 1, "应至少尝试过一次合批")
+  const ddl = executed.filter((sql) => /^\s*CREATE TABLE/i.test(sql))
+  assert.equal(ddl.length, 9, "合批失败后必须逐条建完全部 9 条 DDL")
+  assert.equal(
+    executed.filter((sql) => /INSERT\s+OR\s+REPLACE\s+INTO\s+kv/i.test(sql)).length,
+    1,
+    "建表失败回退不得影响后续数据写入",
+  )
+
+  // 回退成功后应记为「已建表」：再次调用不再重复建表。
+  await d1Driver.put!("k2", "v2", { DB: db })
+  assert.equal(
+    executed.filter((sql) => /^\s*CREATE TABLE/i.test(sql)).length,
+    9,
+    "回退成功后同样应命中「已建表」标记",
+  )
+})
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 性能回归：健康探测结论按 isolate 缓存（TTL 30s），fresh 强制实时
 // ─────────────────────────────────────────────────────────────────────────────
