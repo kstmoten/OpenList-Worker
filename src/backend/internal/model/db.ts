@@ -1077,6 +1077,20 @@ export function isDbWriteBlocked(): boolean {
 }
 
 /**
+ * 默认设置的 `key → value` 索引（模块级预计算）。
+ *
+ * 为什么提到模块级：`isDbShell()` 在**每次 saveDb()** 都会被调用，原实现在这里
+ * 每次都重建一次 Map（默认设置上百条）。defaultDb 是静态字面量、从不被就地
+ * 修改（写入路径都先 `JSON.parse(JSON.stringify(...))` 克隆），因此可以安全地
+ * 只算一次。
+ */
+const DEFAULT_SETTING_VALUE_MAP: Map<string, any> = new Map(
+  (Array.isArray(defaultDb.settings) ? defaultDb.settings : []).map(
+    (s: any) => [String(s.key), s.value] as [string, any],
+  ),
+)
+
+/**
  * 判断一份数据是否为「疑似空库/空壳」。
  *
  * 判定顺序：
@@ -1112,8 +1126,7 @@ export function isDbShell(data: any): boolean {
 
   // 没有任何实体时，只有当设置也全部停留在默认值时，才视作空壳。
   const settings = Array.isArray(data.settings) ? data.settings : []
-  const defaults = Array.isArray(defaultDb.settings) ? defaultDb.settings : []
-  const defaultMap = new Map(defaults.map((s: any) => [String(s.key), s.value]))
+  const defaultMap = DEFAULT_SETTING_VALUE_MAP
   return settings.every(
     (s: any) =>
       defaultMap.has(String(s.key)) &&
@@ -1189,9 +1202,23 @@ const ensureDefaultSettings = (db: any) => {
   const newSettings: any[] = []
   const seenKeys = new Set<string>()
 
+  // 先按 key 建索引，再逐条默认项查表。
+  //
+  // 原实现对**每个**默认项都在整个 `db.settings` 上 `filter()` 一遍，即
+  // `O(默认项数 × 现有项数)`；默认项上百条、每次 loadDb 都要跑，属于纯 CPU
+  // 浪费（配置文件越大越慢）。建索引后降为 `O(n + m)`，取值顺序（保留多份
+  // 同 key 项、优先取非空值的那一份）与原来完全一致。
+  const byKey = new Map<string, any[]>()
+  for (const s of db.settings) {
+    const key = String(s?.key)
+    const bucket = byKey.get(key)
+    if (bucket) bucket.push(s)
+    else byKey.set(key, [s])
+  }
+
   for (const defSetting of defaultDb.settings) {
     seenKeys.add(defSetting.key)
-    const matching = db.settings.filter((s: any) => s.key === defSetting.key)
+    const matching = byKey.get(String(defSetting.key)) || []
     if (matching.length === 0) {
       newSettings.push(JSON.parse(JSON.stringify(defSetting)))
       modified = true
@@ -1314,6 +1341,19 @@ const dbCache = new WeakMap<object, { ts: number; db: any }>()
 const dbInflight = new WeakMap<object, Promise<any>>()
 
 /**
+ * 模块级兜底缓存（**不依赖对象身份**）。
+ *
+ * 为什么需要：`dbCache` / `dbInflight` 都以 `envCtx` 对象为键。而 Cloudflare
+ * Workers 上 `c.env` 可能每个请求都是新对象 —— 于是每请求都 miss、每请求都
+ * 整库读 + `JSON.parse`（`DB_FORMAT=map` 下就是整份配置）。这里再加一层与对象
+ * 身份无关的兜底：命中时直接复用最近一次 load / save 的结果。
+ *
+ * TTL 沿用 `DB_CACHE_TTL_MS`（1s），与 `dbCache` 的语义完全一致：同一 isolate
+ * 内最多看到 1s 前的配置，`saveDb()` 会立即刷新它。不会引入新的陈旧窗口。
+ */
+let fallbackDb: { ts: number; db: any } | null = null
+
+/**
  * 存储后端解析入口。默认直接委托给 store/backend 的 getStoreBackend；
  * 测试可通过 __setStoreBackendLoaderForTest() 注入桩后端，用于统计
  * load/save 次数，锁定 getDb() 的缓存行为（见 db_cache.test.ts）。
@@ -1335,6 +1375,9 @@ export const __resetDbCacheForTest = () => {
     dbCache.delete(globalEnvCtx)
     dbInflight.delete(globalEnvCtx)
   }
+  // 模块级兜底缓存同样是 isolate 级状态，必须一并复位（否则用例会读到上一个
+  // 用例留下的库快照，断言结果取决于执行顺序）。
+  fallbackDb = null
   globalEnvCtx = null
   memoryDb = null
   storeBackendLoader = (env: any) => getStoreBackend(env)
@@ -1516,9 +1559,22 @@ export const getDb = async (envCtx?: any) => {
   const hit = dbCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) return hit.db
 
+  // 3) 模块级兜底：对象键 miss 时复用最近一次 load/save 的结果（TTL 相同）。
+  //
+  // 针对 Cloudflare Workers：`c.env` 若每请求都是新对象，上面的对象键缓存会
+  // 每请求 miss，于是每请求都整库读 + JSON.parse。兜底缓存不看对象身份，
+  // 只保证「最多 1s 陈旧」，与原有语义一致。
+  if (fallbackDb && Date.now() - fallbackDb.ts < DB_CACHE_TTL_MS) {
+    // 顺手补写对象键缓存，让同请求内的后续调用直接命中第一层。
+    dbCache.set(cacheKey, { ts: fallbackDb.ts, db: fallbackDb.db })
+    return fallbackDb.db
+  }
+
   const promise = loadDb(envCtx)
     .then((db) => {
-      dbCache.set(cacheKey, { ts: Date.now(), db })
+      const ts = Date.now()
+      dbCache.set(cacheKey, { ts, db })
+      fallbackDb = { ts, db }
       return db
     })
     .finally(() => {
@@ -2291,6 +2347,8 @@ export const saveDb = async (
   // 调用方以为失败、系统却按新值运行（实测：保存失败后 getDb() 仍读到新 role）。
   const previousDb = memoryDb
   const previousTrusted = dbTrusted
+  // 兜底缓存也要能回滚：落盘失败时不能让「未保存的修改」在模块级缓存里生效。
+  const previousFallback = fallbackDb
 
   memoryDb = data
   dbWriteBlocked = false
@@ -2300,6 +2358,9 @@ export const saveDb = async (
   // 否则「写后读」在无参路径上可能读到 TTL 内的旧快照。
   const cacheKey = envCtx || resolveNoArgKey()
   if (cacheKey) dbCache.set(cacheKey, { ts: Date.now(), db: data })
+  // 模块级兜底缓存同步刷新（见 fallbackDb 的说明）：写入发生在 TTL 内时，
+  // 后续任何 env 对象都应立刻看到新值，而不是旧快照。
+  fallbackDb = { ts: Date.now(), db: data }
 
   // `activeEnv` 已在本函数开头解析（写前守卫也依赖它），这里只需通过可注入的
   // storeBackendLoader 取后端，便于测试统计 load/save 次数。
@@ -2334,15 +2395,13 @@ export const saveDb = async (
       )
     }
     const sealed = await sealDb(data, fieldCipher)
-    console.log(
-      `[DB] saveDb: sealed data size=${JSON.stringify(sealed).length} bytes`,
-    )
     await backend.save(sealed, activeEnv)
   } catch (err: any) {
     // 回滚内存与请求缓存：持久化没成功，就不能让本次修改在本实例内可见，
     // 否则会出现「报错但已生效」的不一致状态。
     memoryDb = previousDb
     dbTrusted = previousTrusted
+    fallbackDb = previousFallback
     if (cacheKey) {
       if (previousDb) dbCache.set(cacheKey, { ts: Date.now(), db: previousDb })
       else dbCache.delete(cacheKey)
