@@ -5083,7 +5083,8 @@ adminRouter.route("/user", userRouter)
 adminRouter.get("/kv/status", async (c) => {
   const [statusData, storeStatus] = await Promise.all([
     getKvStatus(c.env),
-    getStoreStatus(c.env),
+    // fresh: true —— 管理员主动查看状态时要实时结论，不吃 isolate 级健康缓存。
+    getStoreStatus(c.env, { fresh: true }),
   ])
   return c.json({
     code: 200,

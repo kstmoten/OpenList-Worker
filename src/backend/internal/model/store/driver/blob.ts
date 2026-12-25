@@ -43,12 +43,83 @@ function getEsaBlobBinding(env?: any): any | null {
 }
 
 /**
+ * 是否处于「可能提供 Blob 存储」的平台运行时（腾讯云 EdgeOne / 阿里云 ESA）。
+ *
+ * ## 为什么需要这道平台门禁
+ *
+ * `getEdgeOneStore()` 会 `await import("@edgeone/pages-blob")` 再 `getStore()`，
+ * 并用 try/catch 兜住异常 —— 也就是说「SDK 能 import 且 `getStore()` 不抛错」
+ * 就会被当成「Blob 可用」。而 `@edgeone/pages-blob` 是生产依赖，会被打进
+ * Workers 产物，**裸 Cloudflare Workers 上能否抛错并无证据**。一旦它不抛错，
+ * `DB_DRIVER=auto` 就会选中 blob 驱动，之后配置读写全部落空（表现为「设置保存
+ * 不了、刷新就丢」），比直接 503 更难排查。
+ *
+ * 判据与 store/backend.ts 的 isServerlessRuntime()、server/proxy_request.ts 的
+ * isEdgeOneRuntime() 保持同一套平台特征；不匹配就直接判不可用，**不触发任何
+ * SDK import**（也省掉每 isolate 一次的动态 import 探测）。
+ */
+function isBlobPlatformRuntime(env?: any): boolean {
+  const e = env || {}
+  const g: any = typeof globalThis !== "undefined" ? (globalThis as any) : {}
+  const procEnv: any =
+    typeof process !== "undefined" ? (process as any).env || {} : {}
+  try {
+    // 阿里云 ESA：Blob 绑定即平台特征
+    if (e.ESA_BLOB || g.ESA_BLOB || typeof g.ESA !== "undefined") return true
+    // 腾讯云 EdgeOne（Node 云函数跑在 SCF 上，平台会注入该变量）
+    if (
+      e.EDGEONE ||
+      e.EO_REGION ||
+      e.EDGEONE_BLOB ||
+      g.EDGEONE_BLOB ||
+      typeof g.EdgeOne !== "undefined" ||
+      e.TENCENTCLOUD_SCF_FUNCTIONNAME ||
+      procEnv.TENCENTCLOUD_SCF_FUNCTIONNAME ||
+      e.__makersContext
+    ) {
+      return true
+    }
+  } catch {
+    // 探测自身异常不影响结论：按「非 Blob 平台」处理（宁可不用 blob，
+    // 也不要误选它导致配置读写全部落空）。
+  }
+  return false
+}
+
+/**
+ * EdgeOne Blob Store 的 isolate 级缓存（namespace → store）。
+ *
+ * 原来每次调用都要 `await import("@edgeone/pages-blob")` + `getStore()`：一次
+ * 配置写入会探测多次。这里把**成功**的结果缓存下来（失败不缓存，避免一次瞬时
+ * 失败把该 isolate 永久钉在「Blob 不可用」上）。
+ */
+const edgeOneStores = new Map<string, any>()
+
+/** SDK 探测次数（仅供测试：断言平台门禁命中时**不会**触发 `import()`）。 */
+let blobSdkProbeCount = 0
+
+/** 仅供测试：清空 EdgeOne Blob Store 探测缓存与探测计数（模块级状态）。 */
+export const __resetBlobStoreCacheForTest = (): void => {
+  edgeOneStores.clear()
+  blobSdkProbeCount = 0
+}
+
+/** 仅供测试：读取 SDK 探测次数。 */
+export const __getBlobSdkProbeCountForTest = (): number => blobSdkProbeCount
+
+/**
  * 获取 EdgeOne Blob Store（使用 SDK）
  */
 async function getEdgeOneStore(namespace: string = "default"): Promise<any | null> {
+  const cached = edgeOneStores.get(namespace)
+  if (cached) return cached
+
+  blobSdkProbeCount++
   try {
     const { getStore } = await import("@edgeone/pages-blob")
-    return getStore(namespace)
+    const store = getStore(namespace)
+    if (store) edgeOneStores.set(namespace, store)
+    return store ?? null
   } catch {
     return null
   }
@@ -58,6 +129,11 @@ export const blobDriver: Driver = {
   name: "blob",
 
   async isAvailable(env?: any): Promise<boolean> {
+    // 平台门禁：非 EdgeOne / ESA 环境直接判不可用，不触发 SDK import。
+    if (!isBlobPlatformRuntime(env)) {
+      return false
+    }
+
     // 检查 ESA Blob binding
     if (getEsaBlobBinding(env) !== null) {
       return true
@@ -158,7 +234,8 @@ export const blobDriver: Driver = {
 
   async health(env?: any): Promise<any> {
     const esaBlob = getEsaBlobBinding(env)
-    const edgeOneStore = await getEdgeOneStore()
+    // 平台门禁同上：非 EdgeOne / ESA 环境不去 import SDK。
+    const edgeOneStore = isBlobPlatformRuntime(env) ? await getEdgeOneStore() : null
     
     if (esaBlob) {
       try {

@@ -80,6 +80,9 @@ OpenList-Worker 是官方 [OpenListTeam/OpenList](https://github.com/OpenListTea
 - **并发去重**：相同目录列表 / 元信息请求只向上游网盘发起一次，其余请求复用结果，减少限流与 CPU 消耗。
 - **运行平台**：Cloudflare Workers、腾讯云 EdgeOne Makers、阿里云 ESA、Vercel / AWS Lambda 与 Node.js 容器。
 - **数据存储**：Cloudflare D1（SQLite）为主，也支持 KV / Blob / Durable Objects 与外部 MySQL / MariaDB。
+   ⚠️ 仓库自带的 `wrangler.jsonc` **只保留了注释形态的绑定模板**，默认**没有任何存储绑定**；
+   部署前必须自行建库并把 id 填进去（见下方「生产部署」），否则 `DB_DRIVER=auto` 探测失败，
+   除诊断接口外所有 API 会返回 503。
 - **一键部署**：支持 EdgeOne、Cloudflare Workers、阿里云 ESA 部署按钮 + 安装向导。
 
 ---
@@ -111,12 +114,40 @@ pnpm run dev:worker
 
 ### 生产部署
 
+> **必须先手动加上存储绑定。** `wrangler.jsonc` 里的 `d1_databases` / `kv_namespaces` /
+> `durable_objects` / `r2_buckets` 全部是**注释模板**，仓库默认不绑定任何存储；
+> `wrangler` 也不会替你创建或自动绑定额度资源。缺绑定直接部署的结果是：前端页面能打开，
+> 但除 `/api/public/env_check`、`/api/public/init_status`、`/api/healthz` 之外的 API
+> 全部返回 `503 STORAGE_CONFIG_ERROR`（`data.code = "NO_STORAGE"`）。
+
 ```bash
-# 一键部署：构建前端产物 → 部署到 Cloudflare Workers（KV 绑定由 wrangler 自动预配）
+# 0. 先准备存储绑定（三选一，推荐 D1；以下以 D1 为例）
+pnpm add -g wrangler            # 若尚未安装 wrangler
+wrangler login
+wrangler d1 create openlist     # 输出里有 database_id，复制它
+
+# 然后编辑 wrangler.jsonc：取消注释 d1_databases 并填入你自己的 database_id
+#   "d1_databases": [
+#     { "binding": "DB", "database_name": "openlist", "database_id": "<你的 database_id>" }
+#   ]
+# 注意：不要把 database_id 留成空字符串（wrangler 校验会失败）。
+
+# 1. 一键部署：构建前端产物 → 部署到 Cloudflare Workers
 pnpm run deploy
 
 # 或直接部署 Worker（跳过前端构建）
 pnpm run deploy:worker
+```
+
+kv_namespaces 也可以，配置方式相同（`wrangler kv namespace create KV` 拿到 id 后填进
+`kv_namespaces` 的 `id` 字段，`binding` 保持 `KV`）。`scripts/deploy.js` 在检测不到生效
+绑定时会打印警告（不阻断部署），但**不会**替你创建资源。
+
+部署完成后请自检一次：
+
+```bash
+curl -s https://<你的域名>/api/public/env_check
+# 关注 data.storage.driver（不应为 "none"）、data.storage.available（应为 true）、data.issues（应为空）
 ```
 
 </details>
