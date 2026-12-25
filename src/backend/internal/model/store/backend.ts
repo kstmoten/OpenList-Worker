@@ -178,7 +178,11 @@ async function autoDetectDriver(env?: any): Promise<Driver> {
 
   for (const driver of candidates) {
     if (await driver.isAvailable(env)) {
-      console.log(`[DB] Auto-detected driver: ${driver.name}`)
+      // isolate 级只打印一次：探测结论不变时重复打印没有信息量，只会刷屏。
+      if (loggedAutoDetectDriver !== driver.name) {
+        loggedAutoDetectDriver = driver.name
+        console.log(`[DB] Auto-detected driver: ${driver.name}`)
+      }
       return driver
     }
   }
@@ -434,7 +438,7 @@ async function autoPickDriver(
   env: any,
   requested: string,
 ): Promise<Driver | null> {
-  const key = `${requested}:${isServerlessRuntime(env) ? "sl" : "local"}:${envFingerprint(env)}`
+  const key = `${requested}:${isServerlessRuntime(env) ? "sl" : "local"}:${probeFlags(env)}`
   if (autoPickCache?.key === key) return autoPickCache.driver
 
   let driver: Driver | null = null
@@ -656,27 +660,66 @@ let cachedFormat: FormatAdapter | null = null
 let cachedConfig: string | null = null
 
 /**
- * env 对象的稳定身份编号。
+ * 「解析结果日志」是否已打印过（isolate 级，只打印一次）。
  *
- * 为什么需要：auto 模式下驱动探测结果取决于「该 env 里有哪些绑定」。
- * 若仅以 driverName:formatName 做缓存键，同一个进程内先后出现两个不同
- * env（一个有 Blob、一个只有 KV）时会串味。这里给每个 env 对象分配一个
- * 稳定的自增 ID（WeakMap，不阻止 GC），把「是否同一个 env」纳入缓存键。
- *
- * 代价极低：同一 env 对象多次调用恒得同一 ID；不同对象则重探测一次。
+ * 为什么需要：驱动解析未命中时这里会打印一行 `[DB] Using driver=...`。若缓存
+ * 键因环境特征变化而频繁未命中（历史上以 env 对象身份作键，在 Workers 上可能
+ * 每请求都未命中），这行日志就会每请求刷一条，既污染 `wrangler tail` 也让
+ * Logpush 按量计费变贵。缓存键变化本身才值得看，因此按「缓存键」去重。
  */
-const envIds = new WeakMap<object, number>()
-let envIdSeq = 0
-function envFingerprint(env?: any): string {
-  if (env && (typeof env === "object" || typeof env === "function")) {
-    let id = envIds.get(env as object)
-    if (id === undefined) {
-      id = ++envIdSeq
-      envIds.set(env as object, id)
-    }
-    return String(id)
-  }
-  return "none"
+let loggedBackendConfig: string | null = null
+
+/**
+ * 「auto 探测结果」是否已打印过（isolate 级，只打印一次）。
+ *
+ * 同上：`[DB] Auto-detected driver: xxx` 只在结论变化时才有信息量。
+ */
+let loggedAutoDetectDriver: string | null = null
+
+/**
+ * 环境「值指纹」：把「该 env 里有哪些绑定 / 凭据」压成一串短位串。
+ *
+ * ## 为什么不用 env 对象身份（WeakMap 自增 ID）
+ *
+ * Cloudflare Workers 上 `c.env` 及其绑定包装对象**可能每个请求都是新对象**。
+ * 以对象身份作缓存键时，驱动对象缓存与 auto 探测结论会每请求失效 —— 失效即
+ * 重跑 `driver.init()`（D1 的 9 条 DDL）与后端整库读取，这是「Workers 很慢」
+ * 最主要的来源之一。
+ *
+ * 这里的指纹只**读取属性**（零 I/O、零 await），同一 isolate 内取值稳定，
+ * 且足以区分「绑定/凭据不同 => 探测结果会不同」的各种 env。
+ *
+ * 代价：同一 isolate 内两个「绑定有无相同、但底层 namespace 不同」的 env 会
+ * 共用一份缓存。Workers 上一个 Worker 只有一个 env，可接受；测试若需区分两个
+ * env，请让绑定有无不同，或调用 __resetStoreStatusCacheForTest()。
+ */
+function probeFlags(env?: any): string {
+  const e = env && (typeof env === "object" || typeof env === "function") ? env : {}
+  const g: any = typeof globalThis !== "undefined" ? (globalThis as any) : {}
+  const procEnv: any =
+    typeof process !== "undefined" ? (process as any).env || {} : {}
+  // env 优先，其次 process.env（本地 / 容器部署把配置放在环境变量里）
+  const val = (name: string): any => e[name] ?? procEnv[name]
+  const bit = (v: any): string => (v !== undefined && v !== null && v !== "" ? "1" : "0")
+
+  const cfCreds =
+    (val("CF_ACCOUNT") || val("CLOUDFLARE_ACCOUNT_ID")) &&
+    (val("CF_KV_UUID") || val("CLOUDFLARE_KV_NAMESPACE_ID")) &&
+    (val("CF_API_KEY") || val("CLOUDFLARE_API_TOKEN"))
+
+  return [
+    bit(val("DB")), // d1 绑定
+    bit(val("OPENLIST_DB")), // d1 绑定别名
+    bit(val("KV")), // Cloudflare KV 绑定
+    bit(val("DO")), // Durable Objects 绑定
+    bit(val("ESA_BLOB") || g.ESA_BLOB), // ESA Blob 绑定
+    bit(cfCreds), // cfkv 凭据（REST API）
+    // kv 代理模式：需要 origin（index.ts 注入 __requestOrigin）与密钥
+    bit(val("EO_KV_URLS") || val("__requestOrigin")),
+    bit(val("JWT_SECRET")),
+    bit(val("EDGEONE_BLOB") || g.EDGEONE_BLOB || g.EdgeOne), // EdgeOne Blob
+    bit(val("MYSQL_URLS") || val("MYSQL_HOST")), // MySQL（仅本地/容器）
+  ].join("")
 }
 
 /**
@@ -691,9 +734,9 @@ export async function getStorageBackend(
   // 仅用 driverName:formatName 是不够的：当 DB_DRIVER=auto 时，不同 env
   // 可能探测出不同驱动（如本地 env 回退 memory、serverless env 报错，
   // 或一个 env 有 Blob 绑定、另一个只有 KV），共用缓存会返回错误结果。
-  // 因此额外纳入「运行时类型 + env 身份」。
+  // 因此额外纳入「运行时类型 + env 的值指纹（不是对象身份，见 probeFlags）」。
   const runtimeTag = isServerlessRuntime(env) ? "sl" : "local"
-  const config = `${driverName}:${formatName}:${runtimeTag}:${envFingerprint(env)}`
+  const config = `${driverName}:${formatName}:${runtimeTag}:${probeFlags(env)}`
 
   if (cachedDriver && cachedFormat && cachedConfig === config) {
     return { driver: cachedDriver, format: cachedFormat }
@@ -719,7 +762,11 @@ export async function getStorageBackend(
   cachedFormat = format
   cachedConfig = config
 
-  console.log(`[DB] Using driver=${driver.name}, format=${format.name}`)
+  // 同一份缓存键只打印一次（原因见 loggedBackendConfig 的注释）。
+  if (loggedBackendConfig !== config) {
+    loggedBackendConfig = config
+    console.log(`[DB] Using driver=${driver.name}, format=${format.name}`)
+  }
   return { driver, format }
 }
 
@@ -739,12 +786,76 @@ export async function getStoreBackend(env?: any): Promise<StoreBackend> {
 }
 
 /**
+ * 驱动健康探测结论的 isolate 级短 TTL 缓存。
+ *
+ * ## 为什么必须缓存
+ *
+ * `driver.health()` 是一次**真实往返**（d1 是 `SELECT 1`，kv 是读一个健康探针
+ * 键），而 `getStoreStatus()` 会被全局中间件在**每个**非静态 / 非诊断 API 请求
+ * 上串行前置调用（index.ts → getStoreConfigErrorDetail → getStoreStatus）。
+ * 于是每个请求的 TTFB 里都有一次与业务无关的固定 D1/KV 往返。
+ *
+ * 健康结论只与「哪个驱动 + env 里有哪些绑定」有关，与 env 对象身份无关，
+ * 因此键用值（driver.name + probeFlags），不用对象。
+ *
+ * ## 为什么不破坏「存储坏了要 503」
+ *
+ * 缓存的是**上一次健康探测结论**，不是「跳过检查」：写路径的 saveDb 抛错与
+ * 空壳写前守卫是即时的；诊断端点（/api/public/env_check、/api/public/init_status）
+ * 传 `fresh: true` 强制实时探测；且**只缓存健康结论**（见 isHealthyHealth），
+ * 故障期间每个请求都会如实重探并得到 503。代价是「驱动从健康变故障」的最长
+ * 发现时间是 HEALTH_TTL_MS，恢复则是即时的。
+ */
+const HEALTH_TTL_MS = 30_000
+let lastHealth: { at: number; key: string; status: any } | null = null
+
+/**
+ * 健康探测结论是否「健康」（决定要不要缓存它）。
+ *
+ * 只缓存健康结论的原因见 getStoreStatus 内的注释：故障必须**每次如实探测**，
+ * 否则会出现「刚坏掉的 30s 内被旧结论放行」或「恢复后还被旧失败拦住 30s」。
+ *
+ * 各驱动的 health 返回结构不完全统一（d1 用 connected，blob 用 available，
+ * 失败时通常还带 error），这里统一按「没有明确说不行」判为健康。
+ */
+function isHealthyHealth(health: any): boolean {
+  if (!health || typeof health !== "object") return false
+  if (health.connected === false) return false
+  if (health.available === false) return false
+  if (health.error) return false
+  return true
+}
+
+/**
+ * 仅供测试：复位模块级缓存（驱动缓存、auto 探测缓存、健康探测缓存、日志去重
+ * 状态、配置错误日志去重状态）。
+ *
+ * 这些状态都是 isolate 级的，用例之间不清会让断言结果取决于执行顺序。
+ */
+export const __resetStoreStatusCacheForTest = (): void => {
+  lastHealth = null
+  autoPickCache = null
+  cachedDriver = null
+  cachedFormat = null
+  cachedConfig = null
+  loggedAutoDetectDriver = null
+  loggedBackendConfig = null
+  lastConfigErrorLog = null
+}
+
+/**
  * 当前后端的健康/连接状态，用于 /debug/info 与 /admin/kv/status。
  *
  * 若为 EdgeOne KV 代理模式且缺少必需的密钥，会返回 configError，
  * 由上层接口透传给前端，避免用户只看到莫名的 401。
+ *
+ * @param opts.fresh 强制重新探测（跳过 isolate 级健康缓存）。诊断端点用它来
+ *        保证「存储刚好坏掉」时结论立即准确；业务请求不传，走 30s 缓存。
  */
-export async function getStoreStatus(env?: any): Promise<any> {
+export async function getStoreStatus(
+  env?: any,
+  opts: { fresh?: boolean } = {},
+): Promise<any> {
   let driver: any = null
   let format: any = null
   let configError: string | null = null
@@ -776,10 +887,32 @@ export async function getStoreStatus(env?: any): Promise<any> {
   }
 
   let health: any = null
-  try {
-    health = await driver.health(env)
-  } catch (err: any) {
-    health = { connected: false, error: err?.message || String(err) }
+  // 缓存键用「值」：驱动名 + env 绑定特征（见 probeFlags 的说明）。
+  const healthKey = `${driver.name}|${probeFlags(env)}`
+  const cachedHealth =
+    !opts?.fresh &&
+    lastHealth &&
+    lastHealth.key === healthKey &&
+    Date.now() - lastHealth.at < HEALTH_TTL_MS
+      ? lastHealth.status
+      : null
+  if (cachedHealth) {
+    // TTL 内直接复用上一次探测结论，省掉这次真实往返。
+    health = cachedHealth
+  } else {
+    try {
+      health = await driver.health(env)
+    } catch (err: any) {
+      health = { connected: false, error: err?.message || String(err) }
+    }
+    // **只缓存「健康」的结论**：故障结论不缓存，于是
+    //   - 存储真的坏掉时，每个请求都如实探测并得到 503（不会因缓存里的旧
+    //     「健康」结论被放行）；
+    //   - 故障期间不会把「不健康」也缓存 30s，恢复后第一个请求即可放行；
+    //   - 稳态（健康）下每请求省掉这一次往返 —— 这才是热路径。
+    lastHealth = isHealthyHealth(health)
+      ? { at: Date.now(), key: healthKey, status: health }
+      : null
   }
 
   // 注意：这里**刻意不**再做一次 checkProxyConfig 探测。
@@ -813,15 +946,21 @@ export async function getStoreStatus(env?: any): Promise<any> {
  *   - 驱动配置存在错误
  *   - 驱动自报不健康（连接失败、鉴权失败等）
  */
-export async function isPersistentStorageAvailable(env?: any): Promise<boolean> {
-  const status = await getStorageStatusSafe(env)
+export async function isPersistentStorageAvailable(
+  env?: any,
+  opts: { fresh?: boolean } = {},
+): Promise<boolean> {
+  const status = await getStorageStatusSafe(env, opts)
   return isPersistentStatus(status)
 }
 
 /** 存储状态查询，任何异常都折叠成「不可用」状态而非抛出。 */
-async function getStorageStatusSafe(env?: any): Promise<any> {
+async function getStorageStatusSafe(
+  env?: any,
+  opts: { fresh?: boolean } = {},
+): Promise<any> {
   try {
-    return await getStoreStatus(env)
+    return await getStoreStatus(env, opts)
   } catch (err: any) {
     return {
       driver: "none",
@@ -867,13 +1006,14 @@ let lastConfigErrorLog: string | null = null
  *
  * @param opts.silent 不打印日志。诊断接口会被前端轮询（安装向导每秒一次），
  *        由调用方决定是否需要日志，避免刷屏。
+ * @param opts.fresh 强制实时健康探测（诊断端点用；不传则走 30s isolate 缓存）。
  *
- * 不额外做缓存：getStorageBackend 内部已按 env 指纹缓存驱动解析，
+ * 不额外做缓存：getStorageBackend 内部已按值指纹缓存驱动解析，
  * 而 checkProxyConfig 是纯同步读取 env，开销可忽略。
  */
 export async function getStoreConfigErrorDetail(
   env?: any,
-  opts: { silent?: boolean } = {},
+  opts: { silent?: boolean; fresh?: boolean } = {},
 ): Promise<{
   code: StoreConfigErrorCode | null
   message: string | null
@@ -916,7 +1056,7 @@ export async function getStoreConfigErrorDetail(
     if (kvIssue) return proxyConfigError(kvIssue)
   }
 
-  const status = await getStorageStatusSafe(env)
+  const status = await getStorageStatusSafe(env, { fresh: opts.fresh })
 
   // 配置齐全且健康：无错误（重置去重状态，便于下次复现时仍能看到日志）
   if (isPersistentStatus(status)) {

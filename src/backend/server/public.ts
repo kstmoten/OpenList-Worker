@@ -141,12 +141,19 @@ publicRouter.get("/env_check", async (c) => {
   const serverless = isServerlessRuntime(env)
 
   // ── 存储状态（不抛错，内部已做容错）──
-  const storage: any = await getStoreStatus(env).catch((err: any) => ({
-    driver: "none",
-    format: "none",
-    available: false,
-    configError: String(err?.message || err),
-  }))
+  //
+  // `fresh: true`：env_check 是「现在到底怎么了」的诊断入口，必须反映实时状态，
+  // 因此强制真实探测一次。**只探这一次** —— 下面的 isPersistentStorageAvailable
+  // 与 getStoreConfigErrorDetail 都走 isolate 级 30s 健康缓存，会直接命中本次
+  // 结果，不再各自发一次真实往返（此前本接口最多发 3 次 SELECT 1）。
+  const storage: any = await getStoreStatus(env, { fresh: true }).catch(
+    (err: any) => ({
+      driver: "none",
+      format: "none",
+      available: false,
+      configError: String(err?.message || err),
+    }),
+  )
 
   // ── 可用性判定：**复用** isPersistentStorageAvailable（单一来源）──
   //
@@ -156,7 +163,8 @@ publicRouter.get("/env_check", async (c) => {
   // 「503 拦截层」与「安装向导是否放行」判定不一致，且症状极难定位。
   //
   // isPersistentStorageAvailable 内部就是 getStoreStatus + isPersistentStatus，
-  // 因此这里复用不会多一次探测（getStorageBackend 内部已按 env 指纹缓存）。
+  // 因此这里复用不会多一次探测：上面刚做过一次 fresh 探测并写入 isolate 级
+  // 健康缓存（30s），这里（以及下面的 getStoreConfigErrorDetail）都会命中它。
   const storageAvailable = await isPersistentStorageAvailable(env)
 
   // 以下中间量仅用于**挑选 issue 文案**（哪个 code / 哪句话），不再参与可用性计算。
@@ -619,7 +627,10 @@ function adminPassConfigured(env: any): boolean {
 // 否则它在最需要报告问题的场景下反而拿不到任何信息。
 
 publicRouter.get("/init_status", async (c) => {
-  const storageReady = await isPersistentStorageAvailable(c.env)
+  // fresh: true —— 安装向导靠这个接口判断「现在能不能装」，存储刚恢复时要立即
+  // 放行（不能被 30s 健康缓存里的旧失败结论拖住）。本接口每秒被轮询，因此只做
+  // 这一次真实探测：下面 getStoreConfigErrorDetail 会命中同一份缓存结果。
+  const storageReady = await isPersistentStorageAvailable(c.env, { fresh: true })
 
   // 存储不可用时不再尝试读库：此时 getDb() 只会返回内存副本，
   // 据此得出的 initialized=true 是假象。
