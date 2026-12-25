@@ -42,15 +42,66 @@ function getD1(env?: any): any | null {
   return null
 }
 
-const d1Inited = new WeakMap<object, boolean>()
+/**
+ * 「本 isolate 已建表」标记。
+ *
+ * 为什么不再用 `WeakMap<db, boolean>`（对象身份为键）：Cloudflare Workers 上
+ * `env` 与绑定包装对象可能**每个请求都是新对象**，以对象身份作键的标记会随
+ * 请求失效，于是每请求都重跑 9 条 `CREATE TABLE IF NOT EXISTS`（9 次串行 D1
+ * 往返，且发生在业务 handler 之前）。DDL 是幂等的、且一个 isolate 只可能面对
+ * 同一个 D1 库，因此改用「驱动名 + 值特征」字符串键，isolate 级只建一次表。
+ */
+const d1SchemaReady = new Set<string>()
+
+/** 仅供测试：复位「已建表」标记，保证用例之间相互隔离。 */
+export const __resetD1SchemaForTest = (): void => {
+  d1SchemaReady.clear()
+}
+
+/**
+ * 建表语句（模块级常量）：DDL 只取决于方言与表前缀，与环境无关，
+ * 没必要每次调用都重新拼字符串。
+ *
+ * 条数 = 1（kv 表）+ 1（schema_info）+ 7（列式表）= 9。
+ */
+const D1_DDL: string[] = [...KV_SCHEMA_SQLITE, ...buildDdl("sqlite")]
+
+/**
+ * 「已建表」标记的键。
+ *
+ * 只取**值**（不取对象身份）：驱动名 + 表前缀。二者决定 DDL 的内容，
+ * 同一 isolate 内它们相同 => 面对的是同一个库的同一套表。
+ */
+function schemaReadyKey(env?: any): string {
+  const e = env || {}
+  const procEnv: any = typeof process !== "undefined" ? (process as any).env || {} : {}
+  return `${String(e.DB_DRIVER ?? procEnv.DB_DRIVER ?? "d1")}:${String(
+    e.TABLE_PREFIX ?? procEnv.TABLE_PREFIX ?? "",
+  )}`
+}
 
 async function ensureSchema(db: any, env?: any): Promise<void> {
-  if (d1Inited.get(db)) return
+  const key = schemaReadyKey(env)
+  if (d1SchemaReady.has(key)) return
+
+  // 优先用 `db.batch()` 把 9 条 DDL 合成 **1 次往返**（D1 的 batch 在一次
+  // 网络请求里执行整批语句）。DDL 全是 `IF NOT EXISTS`，与逐条 `run()` 语义
+  // 等价；批内失败时回退到逐条提交，让错误信息保持原有粒度（逐条报错更易定位）。
+  if (typeof db.batch === "function") {
+    try {
+      await db.batch(D1_DDL.map((ddl) => db.prepare(ddl)))
+      d1SchemaReady.add(key)
+      return
+    } catch {
+      // 回退：逐条建表。已成功的语句不会重复生效（IF NOT EXISTS 幂等）。
+    }
+  }
+
   // KV 表（map/key 格式）+ 列式表（sql 格式）一并创建
-  for (const ddl of [...KV_SCHEMA_SQLITE, ...buildDdl("sqlite", env)]) {
+  for (const ddl of D1_DDL) {
     await db.prepare(ddl).run()
   }
-  d1Inited.set(db, true)
+  d1SchemaReady.add(key)
 }
 
 export const d1Driver: Driver = {
