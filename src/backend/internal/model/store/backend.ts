@@ -815,14 +815,27 @@ let lastHealth: { at: number; key: string; status: any } | null = null
  * 只缓存健康结论的原因见 getStoreStatus 内的注释：故障必须**每次如实探测**，
  * 否则会出现「刚坏掉的 30s 内被旧结论放行」或「恢复后还被旧失败拦住 30s」。
  *
- * 各驱动的 health 返回结构不完全统一（d1 用 connected，blob 用 available，
- * 失败时通常还带 error），这里统一按「没有明确说不行」判为健康。
+ * ## 判定契约（新驱动必须遵守）
+ *
+ * 各驱动的 health 返回结构并不完全统一（d1 用 `connected`，blob 用 `available`，
+ * 失败时通常还带 `error`），因此这里是一份**兼容性判定**：没有明确说「不行」就
+ * 视为健康。明确说不行的形态（任一命中即为不健康）：
+ *   - `connected === false`（d1 / kv）
+ *   - `available === false`（blob）
+ *   - `error` 非空（任何带错误原因的形态）
+ *   - `ok === false`
+ *   - `status === "error"`
+ *
+ * 新增 / 修改驱动的 health 时请沿用上述任一字段表达失败，否则会被误判为健康
+ * 并进入 30s 缓存（被误判的「假健康」会放行本应 503 的请求）。
  */
 function isHealthyHealth(health: any): boolean {
   if (!health || typeof health !== "object") return false
   if (health.connected === false) return false
   if (health.available === false) return false
   if (health.error) return false
+  if (health.ok === false) return false
+  if (health.status === "error") return false
   return true
 }
 

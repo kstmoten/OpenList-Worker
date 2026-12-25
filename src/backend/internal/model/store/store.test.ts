@@ -634,6 +634,26 @@ test("d1 driver: db.batch 不可用时回退到逐条 run（不因缺 batch 而�
   assert.equal(ddl.length, 9, "无 batch 时应逐条建表（9 条）")
 })
 
+test("d1 driver: init() 与读写路径共用同一「已建表」标记（不重复建表）", async () => {
+  // 回归：init(env) 此前调用 ensureSchema 时**没传 env**，键与读写路径拼出的键
+  // 不一致（`d1:` vs `auto:`），于是同一 isolate 冷启动后会再白跑一轮 9 条 DDL。
+  // 现在「已建表」是 isolate 级一位状态（DDL 与环境无关），init 先跑过后读写
+  // 路径必须直接命中。
+  __resetD1SchemaForTest()
+  const db = createCountingD1Binding()
+  const env: any = { DB_DRIVER: "auto", DB: db }
+
+  await d1Driver.init!(env)
+  assert.equal(db.batchCalls, 1, "init 应合批建表一次")
+  await d1Driver.get!("k1", env)
+  await d1Driver.put!("k1", "v1", env)
+  await d1Driver.get!("k1", env)
+
+  const ddl = db.executed.filter((sql) => /^\s*CREATE TABLE/i.test(sql))
+  assert.equal(ddl.length, 9, "init + 多次读写合计只应建表一轮（9 条）")
+  assert.equal(db.batchCalls, 1, "建表只应合批提交一次（1 次 D1 往返）")
+})
+
 test("d1 driver: db.batch 抛错时回退到逐条 run（不留未建表的半成品状态）", async () => {
   // 合批是性能优化，不是正确性前提：batch 被拒绝（如平台不支持整批 DDL、
   // 瞬时错误）时必须回退到逐条提交，且失败的那次不得把 key 记成「已建表」。

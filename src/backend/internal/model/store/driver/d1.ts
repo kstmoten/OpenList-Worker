@@ -43,46 +43,41 @@ function getD1(env?: any): any | null {
 }
 
 /**
- * 「本 isolate 已建表」标记。
+ * 「本 isolate 已建表」标记（isolate 级一位状态）。
  *
- * 为什么不再用 `WeakMap<db, boolean>`（对象身份为键）：Cloudflare Workers 上
- * `env` 与绑定包装对象可能**每个请求都是新对象**，以对象身份作键的标记会随
- * 请求失效，于是每请求都重跑 9 条 `CREATE TABLE IF NOT EXISTS`（9 次串行 D1
- * 往返，且发生在业务 handler 之前）。DDL 是幂等的、且一个 isolate 只可能面对
- * 同一个 D1 库，因此改用「驱动名 + 值特征」字符串键，isolate 级只建一次表。
+ * ## 为什么不再用 `WeakMap<db, boolean>`（对象身份为键）
+ *
+ * Cloudflare Workers 上 `env` 与绑定包装对象可能**每个请求都是新对象**，以对象
+ * 身份作键的标记会随请求失效，于是每请求都重跑 9 条 `CREATE TABLE IF NOT EXISTS`
+ * （9 次串行 D1 往返，且发生在业务 handler 之前）。
+ *
+ * ## 为什么键可以是一个常量（不需要任何 env 维度）
+ *
+ * - `buildDdl("sqlite")` 的输出与环境无关（`getTablePrefix()` 目前恒为 `x_`，
+ *   全部语句都是 `CREATE TABLE IF NOT EXISTS`，天然幂等）；
+ * - 一个 isolate 只会面对一个 D1 绑定。
+ *
+ * 曾经用 `DB_DRIVER` 拼键是**有害**的：`init(env)` 与读写路径拿到的 env 未必
+ * 同源（默认 `DB_DRIVER=auto` 时 auto 探测走 `init`，而显式路径可能带别的值），
+ * 拼出的键不一致 → 冷启动后再白跑一轮 DDL。既然键与环境无关，就不该让它参与。
  */
-const d1SchemaReady = new Set<string>()
+let d1SchemaReady = false
 
 /** 仅供测试：复位「已建表」标记，保证用例之间相互隔离。 */
 export const __resetD1SchemaForTest = (): void => {
-  d1SchemaReady.clear()
+  d1SchemaReady = false
 }
 
 /**
- * 建表语句（模块级常量）：DDL 只取决于方言与表前缀，与环境无关，
+ * 建表语句（模块级常量）：DDL 只取决于方言（表前缀固定），与环境无关，
  * 没必要每次调用都重新拼字符串。
  *
  * 条数 = 1（kv 表）+ 1（schema_info）+ 7（列式表）= 9。
  */
 const D1_DDL: string[] = [...KV_SCHEMA_SQLITE, ...buildDdl("sqlite")]
 
-/**
- * 「已建表」标记的键。
- *
- * 只取**值**（不取对象身份）：驱动名 + 表前缀。二者决定 DDL 的内容，
- * 同一 isolate 内它们相同 => 面对的是同一个库的同一套表。
- */
-function schemaReadyKey(env?: any): string {
-  const e = env || {}
-  const procEnv: any = typeof process !== "undefined" ? (process as any).env || {} : {}
-  return `${String(e.DB_DRIVER ?? procEnv.DB_DRIVER ?? "d1")}:${String(
-    e.TABLE_PREFIX ?? procEnv.TABLE_PREFIX ?? "",
-  )}`
-}
-
-async function ensureSchema(db: any, env?: any): Promise<void> {
-  const key = schemaReadyKey(env)
-  if (d1SchemaReady.has(key)) return
+async function ensureSchema(db: any): Promise<void> {
+  if (d1SchemaReady) return
 
   // 优先用 `db.batch()` 把 9 条 DDL 合成 **1 次往返**（D1 的 batch 在一次
   // 网络请求里执行整批语句）。DDL 全是 `IF NOT EXISTS`，与逐条 `run()` 语义
@@ -90,7 +85,7 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
   if (typeof db.batch === "function") {
     try {
       await db.batch(D1_DDL.map((ddl) => db.prepare(ddl)))
-      d1SchemaReady.add(key)
+      d1SchemaReady = true
       return
     } catch {
       // 回退：逐条建表。已成功的语句不会重复生效（IF NOT EXISTS 幂等）。
@@ -101,7 +96,7 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
   for (const ddl of D1_DDL) {
     await db.prepare(ddl).run()
   }
-  d1SchemaReady.add(key)
+  d1SchemaReady = true
 }
 
 export const d1Driver: Driver = {
@@ -120,7 +115,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     const result = await db
       .prepare("SELECT value FROM kv WHERE key = ?")
       .bind(key)
@@ -132,7 +127,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     await db
       .prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)")
       .bind(key, value)
@@ -143,7 +138,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     await db.prepare("DELETE FROM kv WHERE key = ?").bind(key).run()
   },
 
@@ -151,7 +146,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     const result = await db
       .prepare("SELECT key FROM kv WHERE key LIKE ? ORDER BY key")
       .bind(`${prefix}%`)
@@ -163,7 +158,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     const stmt = db.prepare(sql)
     const result = await stmt.bind(...params).all()
     return result.results || []
@@ -173,7 +168,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
     const stmt = db.prepare(sql)
     await stmt.bind(...params).run()
   },
@@ -185,7 +180,7 @@ export const d1Driver: Driver = {
     const db = getD1(env)
     if (!db) throw new Error("D1 binding not found")
 
-    await ensureSchema(db, env)
+    await ensureSchema(db)
 
     // D1 batch 单次语句数上限约 100，必须分批提交。
     //
