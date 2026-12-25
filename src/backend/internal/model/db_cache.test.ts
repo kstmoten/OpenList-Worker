@@ -247,6 +247,58 @@ test("getDb: TTL 过期后允许重新加载（缓存不是永久固化）", asy
   assert.equal(stats.load, 2, "TTL 过期后应重新 load，以获取其他实例的写入")
 })
 
+test("getDb: 模块级兜底缓存在对象键 miss 时仍能复用（Workers 上 env 每请求换对象）", async () => {
+  // 回归：dbCache / dbInflight 都以 envCtx 对象为键，而 Cloudflare Workers 上
+  // `c.env` 可能每请求都是新对象 —— 于是每请求都「整库读 + JSON.parse」。
+  // 兜底缓存不看对象身份，只保证最多 1s 陈旧（与原 TTL 语义一致）。
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+
+  const first = await getDb({ DB_DRIVER: "counting" })
+  assert.equal(stats.load, 1)
+
+  // 关键：换一个全新的 env 对象（对象键必然 miss）
+  const second = await getDb({ DB_DRIVER: "counting" })
+  assert.equal(
+    stats.load,
+    1,
+    "对象键 miss 时应由模块级兜底缓存接住，不应再触发一次 load",
+  )
+  assert.equal(second.settings[0].value, "OpenList")
+  assert.equal(second, first, "兜底缓存复用同一份库快照")
+})
+
+test("getDb: 兜底缓存同样受 1s TTL 约束（不是永久固化）", async () => {
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+
+  await getDb({ DB_DRIVER: "counting" })
+  assert.equal(stats.load, 1)
+
+  await new Promise((r) => setTimeout(r, 1100))
+  await getDb({ DB_DRIVER: "counting" })
+  assert.equal(stats.load, 2, "TTL 过期后换 env 对象应重新 load（获取其他实例的写入）")
+})
+
+test("getDb: saveDb 会同步刷新兜底缓存（写后读一致）", async () => {
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+
+  await getDb({ DB_DRIVER: "counting" })
+  assert.equal(stats.load, 1)
+
+  const next = { ...SAMPLE, settings: [{ key: "site_title", value: "Changed" }] }
+  await saveDb(next, { DB_DRIVER: "counting" })
+
+  // 换一个全新的 env 对象读取：仍应看到刚写入的值，且不再触发 load
+  const after = await getDb({ DB_DRIVER: "counting" })
+  assert.equal(stats.load, 1, "saveDb 应刷新兜底缓存，避免重新 load")
+  assert.equal(after.settings[0].value, "Changed")
+})
+
 test("getDb: __resetDbCacheForTest 同时复位写前守卫状态", async () => {
   __resetDbCacheForTest()
   const { backend } = createCountingBackend(SAMPLE)

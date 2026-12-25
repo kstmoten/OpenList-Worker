@@ -1,12 +1,24 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Driver } from "./types"
-import { readDriver, readFormat, getStoreBackend } from "./backend"
+import {
+  readDriver,
+  readFormat,
+  getStoreBackend,
+  getStorageBackend,
+  getStoreStatus,
+  __resetStoreStatusCacheForTest,
+} from "./backend"
 import { readPersistedSecret, writePersistedSecret } from "./json"
 import { mapFormat } from "./format/map"
 import { keyFormat } from "./format/key"
 import { sqlFormat } from "./format/sql"
-import { d1Driver } from "./driver/d1"
+import { d1Driver, __resetD1SchemaForTest } from "./driver/d1"
+import {
+  blobDriver,
+  __resetBlobStoreCacheForTest,
+  __getBlobSdkProbeCountForTest,
+} from "./driver/blob"
 import {
   TABLE_NAMES,
   DDL_TABLE_NAMES,
@@ -517,4 +529,256 @@ test("getKvBinding: 同一 env 只解析一次（含 mode=none），重复调用
     warns.filter((w) => w.includes("getKvBinding")).length <= 1,
     "「未探测到 KV 绑定」的告警每个进程最多打印一次",
   )
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 性能回归：D1 建表 DDL 每个 isolate 只跑一次、且合批成 1 次往返
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 记录所有执行过的 SQL 的 D1 绑定替身。 */
+function createCountingD1Binding() {
+  const executed: string[] = []
+  let batchCalls = 0
+  const store = new Map<string, string>()
+  const db = {
+    executed,
+    get batchCalls() {
+      return batchCalls
+    },
+    prepare(sql: string) {
+      let params: any[] = []
+      const stmt: any = {
+        bind(...args: any[]) {
+          params = args
+          return stmt
+        },
+        async run() {
+          executed.push(sql)
+          if (/INSERT\s+OR\s+REPLACE\s+INTO\s+kv/i.test(sql)) {
+            store.set(String(params[0]), String(params[1]))
+          }
+          return { success: true }
+        },
+        async first() {
+          executed.push(sql)
+          if (/SELECT\s+value\s+FROM\s+kv/i.test(sql)) {
+            return { value: store.get(String(params[0])) ?? null }
+          }
+          return null
+        },
+        async all() {
+          executed.push(sql)
+          return { results: [] }
+        },
+      }
+      return stmt
+    },
+    async batch(stmts: any[]) {
+      batchCalls++
+      // D1 的 batch 在**一次往返**里执行整批语句
+      for (const s of stmts) await s.run()
+      return []
+    },
+  }
+  return db
+}
+
+test("d1 driver: 建表 DDL 每个 isolate 只执行一次（换 env 对象也不重跑）", async () => {
+  // 回归：此前用 `WeakMap<db, boolean>` 记「已建表」，而 Workers 上 env / 绑定
+  // 包装对象可能每请求都是新对象 → 每请求重跑 9 条 DDL（9 次串行 D1 往返）。
+  __resetD1SchemaForTest()
+  const db = createCountingD1Binding()
+
+  // 两次调用故意传**不同的 env 对象**，模拟「每请求一个新 c.env」。
+  await d1Driver.put!("k1", "v1", { DB: db })
+  await d1Driver.put!("k2", "v2", { DB: db })
+
+  const ddl = db.executed.filter((sql) => /^\s*CREATE TABLE/i.test(sql))
+  assert.equal(ddl.length, 9, "两次写入只应建表一次：kv + schema_info + 7 张列式表")
+  assert.equal(
+    db.batchCalls,
+    1,
+    "9 条 DDL 应通过一次 db.batch() 提交（1 次往返，而不是 9 次）",
+  )
+  // 数据写入本身仍然照常执行（缓存只省 DDL，不影响读写语义）
+  assert.equal(db.executed.filter((s) => /INSERT\s+OR\s+REPLACE\s+INTO\s+kv/i.test(s)).length, 2)
+})
+
+test("d1 driver: db.batch 不可用时回退到逐条 run（不因缺 batch 而失败）", async () => {
+  __resetD1SchemaForTest()
+  const executed: string[] = []
+  const db = {
+    prepare(sql: string) {
+      const stmt: any = {
+        bind() {
+          return stmt
+        },
+        async run() {
+          executed.push(sql)
+          return { success: true }
+        },
+        async first() {
+          return null
+        },
+        async all() {
+          return { results: [] }
+        },
+      }
+      return stmt
+    },
+    // 故意不提供 batch()
+  }
+
+  await d1Driver.get!("missing-key", { DB: db })
+  const ddl = executed.filter((sql) => /^\s*CREATE TABLE/i.test(sql))
+  assert.equal(ddl.length, 9, "无 batch 时应逐条建表（9 条）")
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 性能回归：健康探测结论按 isolate 缓存（TTL 30s），fresh 强制实时
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("getStoreStatus: TTL 内复用健康探测结论，fresh=true 强制重探", async () => {
+  // 回归：d1 的 health() 是真实 `SELECT 1`；全局中间件在每个 API 请求上串行
+  // 前置调用它，等于每请求多一次 D1 往返。
+  __resetStoreStatusCacheForTest()
+
+  let probes = 0
+  const db = {
+    prepare(sql: string) {
+      const stmt: any = {
+        bind() {
+          return stmt
+        },
+        async first() {
+          if (/^SELECT 1$/i.test(sql.trim())) probes++
+          return null
+        },
+        async run() {
+          return { success: true }
+        },
+        async all() {
+          return { results: [] }
+        },
+      }
+      return stmt
+    },
+    async batch() {
+      return []
+    },
+  }
+  const env: any = { DB_DRIVER: "d1", DB_FORMAT: "map", DB: db }
+
+  const first = await getStoreStatus(env)
+  assert.equal(probes, 1, "首次调用应真实探测一次")
+  assert.equal(first.connected, true)
+
+  // 第二个 env 对象（同绑定特征）：驱动解析与健康结论都应命中缓存
+  const second = await getStoreStatus({ DB_DRIVER: "d1", DB_FORMAT: "map", DB: db })
+  assert.equal(probes, 1, "TTL 内不应再发真实探测（此前每请求 1 次 SELECT 1）")
+  assert.equal(second.connected, true)
+
+  // 诊断端点必须能拿到实时结论
+  await getStoreStatus(env, { fresh: true })
+  assert.equal(probes, 2, "fresh: true 必须强制重新探测")
+})
+
+test("getStoreStatus: 故障结论不缓存（每请求如实重探，恢复后立即放行）", async () => {
+  // 语义不变量：存储真的坏了必须仍然报错 / 503。缓存只服务「稳态热路径」，
+  // 故障路径每次都重新探测，因此恢复是即时的（不会被 30s 缓存里的旧失败拦住）。
+  __resetStoreStatusCacheForTest()
+
+  let failing = true
+  let probes = 0
+  const db = {
+    prepare(sql: string) {
+      const stmt: any = {
+        bind() {
+          return stmt
+        },
+        async first() {
+          if (/^SELECT 1$/i.test(sql.trim())) {
+            probes++
+            if (failing) throw new Error("D1_ERROR: network unreachable")
+            return null
+          }
+          return null
+        },
+        async run() {
+          return { success: true }
+        },
+        async all() {
+          return { results: [] }
+        },
+      }
+      return stmt
+    },
+    async batch() {
+      return []
+    },
+  }
+  const env: any = { DB_DRIVER: "d1", DB_FORMAT: "map", DB: db }
+
+  const bad = await getStoreStatus(env)
+  assert.equal(bad.connected, false, "探测失败必须如实报不健康（503 拦截依赖它）")
+  assert.match(String(bad.error), /network unreachable/)
+
+  const stillBad = await getStoreStatus(env)
+  assert.equal(probes, 2, "故障结论不得被缓存：每个请求都必须如实重探")
+  assert.equal(stillBad.connected, false)
+
+  failing = false
+  const recovered = await getStoreStatus(env)
+  assert.equal(recovered.connected, true, "存储恢复后应立即放行，不被健康缓存拖住")
+})
+
+test("backend factory: 缓存键用值指纹，换 env 对象仍命中驱动缓存", async () => {
+  // 回归：缓存键曾含 env 对象身份（WeakMap 自增 ID），Workers 上每请求换对象
+  // → 每请求重跑驱动探测与 driver.init()（9 条 DDL）。
+  __resetStoreStatusCacheForTest()
+
+  const a = await getStorageBackend({
+    DB_DRIVER: "d1",
+    DB_FORMAT: "map",
+    DB: createMockD1Binding(),
+  })
+  const b = await getStorageBackend({
+    DB_DRIVER: "d1",
+    DB_FORMAT: "map",
+    DB: createMockD1Binding(),
+  })
+  assert.equal(b.driver, a.driver, "绑定特征相同 ⇒ 应复用同一份驱动缓存")
+  assert.equal(b.format, a.format)
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 性能/安全回归：blob 驱动的平台门禁
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("blob driver: 非 EdgeOne/ESA 环境直接判不可用，且不触发 SDK import", async () => {
+  // 回归：`isAvailable` 曾无条件 `import("@edgeone/pages-blob")` + `getStore()`，
+  // 只要它不抛错，`DB_DRIVER=auto` 就会在裸 Cloudflare Workers 上选中 blob，
+  // 随后配置读写全部落空（「设置保存不了、刷新就丢」）。
+  __resetBlobStoreCacheForTest()
+
+  assert.equal(
+    await blobDriver.isAvailable({}),
+    false,
+    "没有 ESA_BLOB / EdgeOne 特征的裸环境不得判定 blob 可用",
+  )
+  assert.equal(
+    __getBlobSdkProbeCountForTest(),
+    0,
+    "平台门禁未命中时不得触发 import(\"@edgeone/pages-blob\")",
+  )
+
+  // 真在 ESA 上（有 Blob 绑定）时行为不变：判定可用。
+  const esaBlob = {
+    get: async () => null,
+    put: async () => {},
+    delete: async () => {},
+    head: async () => null,
+    list: async () => ({ keys: [] }),
+  }
+  assert.equal(await blobDriver.isAvailable({ ESA_BLOB: esaBlob }), true)
 })

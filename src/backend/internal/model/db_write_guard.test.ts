@@ -147,3 +147,27 @@ test("不变量：读取（getDb）不得产生隐式写入", async () => {
   // 历史缺陷：ensureDefaultSettings() 会隐式 saveDb()，读取也变成写入。
   assert.equal(after, before, "getDb() 不得改变持久化内容（不得隐式落盘）")
 })
+
+test("空壳判定：默认值未改动的空库仍是空壳（defaultMap 预计算不改变判定）", async () => {
+  // 回归：为省掉「每次 saveDb 都重建 defaultMap」的 CPU，判定改为查模块级
+  // 预计算索引（见 db.ts 的 DEFAULT_SETTING_VALUE_MAP）。这里锁定判定结果不变：
+  //   - 默认库（无实体、设置全为默认值）→ 空壳 → 写前守卫必须拦下；
+  //   - 任一设置偏离默认值 → 不是空壳 → 允许写入（不能误伤正常保存）。
+  const db = await import("./db")
+
+  const defaultCopy = JSON.parse(JSON.stringify(db.defaultDb))
+  assert.equal(db.isDbShell(defaultCopy), true, "默认库应判为空壳")
+
+  const changed = JSON.parse(JSON.stringify(db.defaultDb))
+  changed.settings[0].value = "definitely-not-the-default-value"
+  assert.equal(db.isDbShell(changed), false, "有设置偏离默认值时不是空壳")
+
+  // 守卫端到端：默认库（空壳）落盘必须被拒绝，与 T-D 之前的行为一致。
+  const env = freshEnv()
+  assert.equal(
+    await db.saveDb(defaultCopy, env),
+    false,
+    "空壳（默认库）写入必须默认被拒绝",
+  )
+  assert.equal(db.isDbWriteBlocked(), true, "守卫应记录本次拦截")
+})
